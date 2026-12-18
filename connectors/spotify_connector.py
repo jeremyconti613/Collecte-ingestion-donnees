@@ -1,11 +1,23 @@
+import logging
 import time
 from typing import Iterator, Optional
 
 import requests
 
 
+logger = logging.getLogger(__name__)
+
+
 class SpotifyAPIError(RuntimeError):
     pass
+
+
+class SpotifyRateLimitError(SpotifyAPIError):
+    def __init__(self, url: str, retry_after: int, quota_exceeded: bool) -> None:
+        self.retry_after = retry_after
+        self.quota_exceeded = quota_exceeded
+        reason = "quota épuisé" if quota_exceeded else "débit limité"
+        super().__init__(f"Spotify HTTP 429 sur {url} ({reason}) : réessayer dans {retry_after} s")
 
 
 class SpotifyConnector:
@@ -29,6 +41,10 @@ class SpotifyConnector:
         self.timeout = timeout
         self.max_retries = max_retries
         self.access_token: Optional[str] = None
+        self.session = requests.Session()
+
+    def close(self) -> None:
+        self.session.close()
 
     def get_artist_albums(
         self,
@@ -39,15 +55,13 @@ class SpotifyConnector:
             raise ValueError("artist_id is required")
         if not 1 <= page_size <= 10:
             raise ValueError("page_size must be between 1 and 10")
-        if not self.access_token:
-            self.authenticate()
-
         offset = 0
         seen_album_ids = set()
         while True:
-            response = self._api_request(
+            response = self._request(
                 "GET",
                 f"{self.ARTISTS_URL}/{artist_id}/albums",
+                bearer=True,
                 params={
                     "include_groups": "album,single,compilation,appears_on",
                     "limit": page_size,
@@ -73,20 +87,18 @@ class SpotifyConnector:
     def get_album_tracks(
         self,
         album_id: str,
-        page_size: int = 10,
+        page_size: int = 50,
     ) -> Iterator[dict]:
         if not album_id:
             raise ValueError("album_id is required")
-        if not 1 <= page_size <= 10:
-            raise ValueError("page_size must be between 1 and 10")
-        if not self.access_token:
-            self.authenticate()
-
+        if not 1 <= page_size <= 50:
+            raise ValueError("page_size must be between 1 and 50")
         offset = 0
         while True:
-            response = self._api_request(
+            response = self._request(
                 "GET",
                 f"{self.ALBUMS_URL}/{album_id}/tracks",
+                bearer=True,
                 params={"limit": page_size, "offset": offset},
             )
             result = response.json()
@@ -113,86 +125,60 @@ class SpotifyConnector:
         if not self.access_token:
             raise SpotifyAPIError("Spotify authentication did not return an access token")
 
-    def _request(self, method: str, url: str, **kwargs) -> requests.Response:
-        for attempt in range(self.max_retries):
-            try:
-                response = requests.request(
-                    method,
-                    url,
-                    timeout=self.timeout,
-                    **kwargs,
-                )
-                if response.status_code == 429:
-                    retry_after = int(response.headers.get("Retry-After", "1"))
-                    if attempt == self.max_retries - 1:
-                        break
-                    time.sleep(retry_after)
-                    continue
+    def _request(
+        self, method: str, url: str, *, bearer: bool = False, **kwargs
+    ) -> requests.Response:
+        if bearer and not self.access_token:
+            self.authenticate()
 
-                if 500 <= response.status_code < 600:
-                    if attempt == self.max_retries - 1:
-                        break
-                    time.sleep(2**attempt)
-                    continue
-
-                if not response.ok:
-                    detail = response.text[:500]
-                    raise SpotifyAPIError(
-                        f"Spotify API returned HTTP {response.status_code}: {detail}"
-                    )
-                return response
-            except requests.RequestException as exc:
-                if attempt == self.max_retries - 1:
-                    raise SpotifyAPIError(
-                        f"Spotify API request failed after {self.max_retries} attempts"
-                    ) from exc
-                time.sleep(2**attempt)
-
-        raise SpotifyAPIError(
-            f"Spotify API request was not successful after {self.max_retries} attempts"
-        )
-
-    def _api_request(self, method: str, url: str, **kwargs) -> requests.Response:
         headers = kwargs.pop("headers", {})
+        refreshed = False
         for attempt in range(self.max_retries):
-            headers["Authorization"] = f"Bearer {self.access_token}"
+            last_attempt = attempt == self.max_retries - 1
+            delay = 2**attempt
+            if bearer:
+                headers = {**headers, "Authorization": f"Bearer {self.access_token}"}
             try:
-                response = requests.request(
-                    method,
-                    url,
-                    timeout=self.timeout,
-                    headers=headers,
-                    **kwargs,
+                response = self.session.request(
+                    method, url, timeout=self.timeout, headers=headers, **kwargs
                 )
-                if response.status_code == 401:
-                    if attempt == self.max_retries - 1:
-                        break
-                    self.authenticate()
-                    continue
-                if response.status_code == 429:
-                    retry_after = int(response.headers.get("Retry-After", "1"))
-                    if attempt == self.max_retries - 1:
-                        break
-                    time.sleep(retry_after)
-                    continue
-                if 500 <= response.status_code < 600:
-                    if attempt == self.max_retries - 1:
-                        break
-                    time.sleep(2**attempt)
-                    continue
-                if not response.ok:
-                    detail = response.text[:500]
-                    raise SpotifyAPIError(
-                        f"Spotify API returned HTTP {response.status_code}: {detail}"
-                    )
-                return response
             except requests.RequestException as exc:
-                if attempt == self.max_retries - 1:
+                if last_attempt:
                     raise SpotifyAPIError(
-                        f"Spotify API request failed after {self.max_retries} attempts"
+                        f"{method} {url} : échec réseau après {self.max_retries} tentatives"
                     ) from exc
-                time.sleep(2**attempt)
+                reason = type(exc).__name__
+            else:
+                status = response.status_code
+                if status == 401 and bearer and not refreshed and not last_attempt:
+                    self.authenticate()
+                    refreshed = True
+                    continue
+                if status == 429:
+                    try:
+                        delay = max(0, int(response.headers.get("Retry-After", delay)))
+                    except ValueError:
+                        pass
+                    try:
+                        body = response.json()
+                    except ValueError:
+                        body = None
+                    error = body.get("error") if isinstance(body, dict) else None
+                    quota_exceeded = isinstance(error, dict) and error.get("reason") == "QUOTA_EXCEEDED"
+                    if quota_exceeded or last_attempt or delay > 60:
+                        raise SpotifyRateLimitError(url, delay, quota_exceeded)
+                elif response.ok:
+                    return response
+                elif not 500 <= status < 600 or last_attempt:
+                    raise SpotifyAPIError(
+                        f"{method} {url} : HTTP {status} — {response.text[:500]}"
+                    )
+                reason = f"HTTP {status}"
 
-        raise SpotifyAPIError(
-            f"Spotify API request was not successful after {self.max_retries} attempts"
-        )
+            logger.warning(
+                "%s %s : %s, nouvelle tentative dans %s s (%s/%s)",
+                method, url, reason, delay, attempt + 1, self.max_retries,
+            )
+            time.sleep(delay)
+
+        raise SpotifyAPIError(f"{method} {url} : aucune tentative configurée")

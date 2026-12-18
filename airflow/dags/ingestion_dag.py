@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from airflow.decorators import dag, task
+from airflow.exceptions import AirflowFailException
 from airflow.operators.python import get_current_context
 
 PROJECT_ROOT = Path(
@@ -14,7 +15,7 @@ PROJECT_ROOT = Path(
 )
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.producers.track_producer import run_ingestion
+RETRY_DELAY = timedelta(minutes=5)
 
 
 @dag(
@@ -27,21 +28,30 @@ from src.producers.track_producer import run_ingestion
     default_args={
         "owner": "airflow",
         "retries": 1,
-        "retry_delay": timedelta(minutes=5),
+        "retry_delay": RETRY_DELAY,
     },
     tags=["spotify", "kafka", "ingestion"],
 )
 def spotify_tracks_ingestion():
-    @task(task_id="extract_spotify_tracks")
+    @task(task_id="extract_spotify_tracks", execution_timeout=timedelta(hours=2))
     def extract_tracks() -> dict[str, str]:
-        context = get_current_context()
-        dag_run = context["dag_run"]
-        run_id = dag_run.run_id
+        from connectors.spotify_connector import SpotifyRateLimitError
+        from src.producers.track_producer import run_ingestion
+
+        dag_run = get_current_context()["dag_run"]
         run_started_at = dag_run.start_date or datetime.now(timezone.utc)
-        extracted_at_utc = run_started_at.astimezone(timezone.utc).isoformat()
-        run_ingestion(extracted_at_utc)
+        try:
+            extracted_at_utc = run_ingestion(
+                run_started_at.astimezone(timezone.utc).isoformat(), run_id=dag_run.run_id
+            )
+        except SpotifyRateLimitError as exc:
+            if exc.quota_exceeded or exc.retry_after > RETRY_DELAY.total_seconds():
+                raise AirflowFailException(
+                    f"{exc}. Après ce délai, relancez la tâche dans la même exécution du DAG."
+                ) from exc
+            raise
         return {
-            "run_id": run_id,
+            "run_id": dag_run.run_id,
             "extracted_at_utc": extracted_at_utc,
         }
 

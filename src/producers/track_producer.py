@@ -1,7 +1,11 @@
+import hashlib
 import json
+import logging
 import os
 import sys
+from contextlib import closing
 from datetime import date, datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -14,6 +18,7 @@ from connectors.spotify_connector import SpotifyAPIError, SpotifyConnector
 SEED_ARTISTS_PATH = PROJECT_ROOT / "data" / "input" / "spotify_track_seed_artists.json"
 TRACK_OUTPUT_PATH = PROJECT_ROOT / "data" / "output" / "spotify_artist_tracks_since_2026.jsonl"
 START_DATE = date(2026, 1, 1)
+logger = logging.getLogger(__name__)
 
 
 def load_seed_artists(path: Path, limit: int) -> list[dict]:
@@ -84,12 +89,43 @@ def album_release_date(album: dict) -> date | None:
     return None
 
 
+def save_checkpoint(path: Path, extracted_at: str, completed_artists: set[str]) -> None:
+    tmp_path = path.with_suffix(".tmp")
+    tmp_path.write_text(
+        json.dumps(
+            {"extracted_at_utc": extracted_at, "completed_artist_ids": sorted(completed_artists)}
+        ),
+        encoding="utf-8",
+    )
+    tmp_path.replace(path)
+
+
 def append_new_tracks(
     connector: SpotifyConnector,
     artists: list[dict],
     output_path: Path,
     extracted_at: str,
-) -> tuple[int, int, int, int]:
+    checkpoint_path: Path | None = None,
+) -> tuple[str, int, int, int, int]:
+    completed_artists: set[str] = set()
+    if checkpoint_path is not None:
+        checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+        if checkpoint_path.exists():
+            checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+            extracted_at = checkpoint["extracted_at_utc"]
+            completed_artists.update(checkpoint["completed_artist_ids"])
+            if completed_artists and not output_path.is_file():
+                raise FileNotFoundError(f"Fichier d'ingestion absent malgré la reprise : {output_path}")
+        else:
+            save_checkpoint(checkpoint_path, extracted_at, completed_artists)
+
+    @lru_cache(maxsize=128)
+    def album_tracks(album_id: str) -> tuple[dict, ...]:
+        return tuple(connector.get_album_tracks(album_id))
+
+    logger.info(
+        "Extraction Spotify : %s artistes, %s déjà terminés", len(artists), len(completed_artists)
+    )
     existing = load_existing_occurrences(output_path)
     new_count = 0
     old_count = 0
@@ -99,22 +135,27 @@ def append_new_tracks(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with output_path.open("a", encoding="utf-8") as output:
         for index, artist in enumerate(artists, start=1):
+            artist_id = artist["id"]
+            if artist_id in completed_artists:
+                continue
+            artist_name = artist["name"] or artist_id
+            logger.info("Extraction %s/%s : %s", index, len(artists), artist_name)
             artist_new_count = 0
-            for album in connector.get_artist_albums(artist["id"]):
+            for album in connector.get_artist_albums(artist_id):
                 album_id = album.get("id")
                 release_date = album_release_date(album)
                 if not album_id or release_date is None or release_date < START_DATE:
                     skipped_albums += 1
                     continue
 
-                for track in connector.get_album_tracks(album_id):
+                for track in album_tracks(album_id):
                     track_id = track.get("id")
                     if not track_id:
                         skipped_without_id += 1
                         continue
                     record = {
                         "event_type": "spotify.artist.album_track",
-                        "seed_artist_id": artist["id"],
+                        "seed_artist_id": artist_id,
                         "seed_artist_name": artist["name"],
                         "album_id": album_id,
                         "album_name": album.get("name"),
@@ -136,14 +177,19 @@ def append_new_tracks(
                     new_count += 1
                     artist_new_count += 1
 
-            print(
-                f"{index}/{len(artists)} {artist['name'] or artist['id']}: "
-                f"{artist_new_count} nouvelle(s) occurrence(s)"
+            if checkpoint_path is not None:
+                # Écrire les titres avant de marquer l'artiste comme terminé.
+                output.flush()
+                completed_artists.add(artist_id)
+                save_checkpoint(checkpoint_path, extracted_at, completed_artists)
+            logger.info(
+                "%s/%s %s : %s nouvelle(s) occurrence(s)",
+                index, len(artists), artist_name, artist_new_count,
             )
-    return new_count, old_count, skipped_without_id, skipped_albums
+    return extracted_at, new_count, old_count, skipped_without_id, skipped_albums
 
 
-def run_ingestion(extracted_at: str | None = None) -> str:
+def run_ingestion(extracted_at: str | None = None, *, run_id: str | None = None) -> str:
     load_dotenv(PROJECT_ROOT / ".env")
 
     artist_limit = int(os.getenv("SPOTIFY_TRACK_ARTIST_LIMIT", "200"))
@@ -151,28 +197,35 @@ def run_ingestion(extracted_at: str | None = None) -> str:
         raise ValueError("SPOTIFY_TRACK_ARTIST_LIMIT doit être supérieur à zéro")
 
     artists = load_seed_artists(SEED_ARTISTS_PATH, artist_limit)
+    checkpoint_path = None
+    if run_id is not None:
+        run_hash = hashlib.sha256(run_id.encode("utf-8")).hexdigest()[:16]
+        checkpoint_path = TRACK_OUTPUT_PATH.parent / "airflow" / f"{run_hash}_extract.json"
+
     connector = SpotifyConnector(
         client_id=os.getenv("SPOTIFY_CLIENT_ID", ""),
         client_secret=os.getenv("SPOTIFY_CLIENT_SECRET", ""),
     )
-    extracted_at = extracted_at or datetime.now(timezone.utc).isoformat()
-    new_count, old_count, skipped_without_id, skipped_albums = append_new_tracks(
-        connector=connector,
-        artists=artists,
-        output_path=TRACK_OUTPUT_PATH,
-        extracted_at=extracted_at,
-    )
+    with closing(connector):
+        extracted_at, new_count, old_count, skipped_without_id, skipped_albums = append_new_tracks(
+            connector=connector,
+            artists=artists,
+            output_path=TRACK_OUTPUT_PATH,
+            extracted_at=extracted_at or datetime.now(timezone.utc).isoformat(),
+            checkpoint_path=checkpoint_path,
+        )
 
-    print(
-        f"Terminé : {new_count} nouvelle(s) occurrence(s), "
-        f"{old_count} déjà connue(s), {skipped_albums} album(s) antérieur(s) "
-        f"ou sans date exploitable, {skipped_without_id} titre(s) sans ID stable."
+    logger.info(
+        "Tentative terminée : %s nouvelle(s) occurrence(s), %s déjà connue(s), "
+        "%s album(s) antérieur(s) ou sans date exploitable, %s titre(s) sans ID stable. "
+        "Fichier incrémental : %s",
+        new_count, old_count, skipped_albums, skipped_without_id, TRACK_OUTPUT_PATH,
     )
-    print(f"Fichier incrémental : {TRACK_OUTPUT_PATH}")
     return extracted_at
 
 
 def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
         run_ingestion()
     except (SpotifyAPIError, ValueError) as exc:

@@ -8,7 +8,7 @@ La Web API Spotify ne fournit pas de classement exhaustif des artistes les plus 
 
 ## Fonctionnement
 
-Le connecteur s'authentifie avec OAuth Client Credentials, récupère par pages de 10 les albums, singles, compilations et apparitions des artistes, puis lit leurs titres. Il filtre sur la date de sortie de l'album donnée par Spotify; une réédition peut ainsi être considérée comme une sortie récente. Les dates absentes ou invalides sont ignorées.
+Le connecteur s'authentifie avec OAuth Client Credentials, récupère par pages de 10 les albums, singles, compilations et apparitions des artistes, puis lit leurs titres par pages de 50. Il ne s'arrête pas au premier album ancien : Spotify ne garantit pas l'ordre des dates. Une réédition peut être considérée comme une sortie récente et les dates absentes ou invalides sont ignorées. La liste de titres d'un album partagé par plusieurs artistes source peut être réutilisée sans fusionner leurs occurrences.
 
 Le résultat est ajouté à `data/output/spotify_artist_tracks_since_2026.jsonl`, un objet JSON par ligne. La clé d'idempotence est `(seed_artist_id, album_id, track_id)`: les occurrences déjà collectées sont ignorées, mais un même titre sur plusieurs albums est conservé. En cas d'interruption, les lignes déjà écrites restent présentes et la relance continue sans les dupliquer.
 
@@ -38,6 +38,12 @@ Le DAG `spotify_tracks_ingestion`, défini dans `airflow/dags/ingestion_dag.py`,
 1. `extract_spotify_tracks` récupère les nouvelles occurrences Spotify et les ajoute au fichier incrémental.
 2. `clean_and_transform_tracks` valide les enregistrements avec le schéma JSON, retire les champs Spotify non retenus et prépare le lot de l'exécution.
 3. `publish_tracks_to_kafka` publie chaque occurrence dans Kafka avec une clé basée sur l'artiste source, l'album et le titre; la tâche attend l'accusé de réception du broker.
+
+### Quand l'extraction prend du temps
+
+Dans les logs de `extract_spotify_tracks`, la dernière ligne `Extraction N/200` indique quel artiste est en cours de traitement. Les attentes avant un nouvel appel Spotify sont aussi journalisées. Une tentative est limitée à deux heures et Airflow peut réessayer une fois, après cinq minutes. Si Spotify annonce un quota épuisé ou demande une attente supérieure à cinq minutes, la tâche échoue sans retry automatique : attendez le délai affiché.
+
+Pour reprendre une extraction en échec, utilisez **Clear** sur `extract_spotify_tracks` et ses tâches aval **dans la même exécution**, plutôt que de déclencher un nouveau run. Le checkpoint dans `data/output/airflow/` permet d'ignorer les artistes terminés et de conserver le même horodatage de lot. Les occurrences déjà écrites par un run abandonné restent dans le fichier brut, mais un nouveau run ne les republie pas automatiquement.
 
 ### Démarrage local avec Docker Compose
 
