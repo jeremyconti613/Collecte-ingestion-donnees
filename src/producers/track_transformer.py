@@ -33,7 +33,7 @@ RECORD_FIELDS = (
 )
 
 
-def transform_tracks(run_id: str, extracted_at_utc: str) -> Path:
+def transform_tracks(run_id: str, extracted_at_utc: str | None) -> Path:
     if not INPUT_PATH.exists():
         raise FileNotFoundError(f"Fichier d'ingestion absent: {INPUT_PATH}")
 
@@ -64,7 +64,10 @@ def transform_tracks(run_id: str, extracted_at_utc: str) -> Path:
                 )
                 raise ValueError(f"Enregistrement invalide, ligne {line_number}: {details}")
 
-            if record["extracted_at_utc"] != extracted_at_utc:
+            if (
+                extracted_at_utc is not None
+                and record["extracted_at_utc"] != extracted_at_utc
+            ):
                 continue
             if record["track_id"] != record["track"]["id"]:
                 raise ValueError(

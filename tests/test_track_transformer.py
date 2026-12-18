@@ -77,6 +77,29 @@ class TrackTransformerTests(unittest.TestCase):
                 "2026-01-01T00:00:00+00:00",
             )
 
+    def test_transforms_all_existing_batches_when_timestamp_is_none(self) -> None:
+        first_record = self.make_record("2026-01-01T00:00:00+00:00")
+        second_record = self.make_record("2026-02-01T00:00:00+00:00")
+        second_record["seed_artist_id"] = "artist-2"
+        second_record["track_id"] = "track-2"
+        second_record["track"]["id"] = "track-2"
+        self.input_path.write_text(
+            json.dumps(first_record) + "\n" + json.dumps(second_record) + "\n",
+            encoding="utf-8",
+        )
+
+        with (
+            patch.object(track_transformer, "PROJECT_ROOT", self.root),
+            patch.object(track_transformer, "INPUT_PATH", self.input_path),
+        ):
+            output_path = track_transformer.transform_tracks("all-data", None)
+
+        output_records = [
+            json.loads(line)
+            for line in output_path.read_text(encoding="utf-8").splitlines()
+        ]
+        self.assertEqual(len(output_records), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -39,6 +39,12 @@ Le DAG `spotify_tracks_ingestion`, défini dans `airflow/dags/ingestion_dag.py`,
 2. `clean_and_transform_tracks` valide les enregistrements avec le schéma JSON, retire les champs Spotify non retenus et prépare le lot de l'exécution.
 3. `publish_tracks_to_kafka` publie chaque occurrence dans Kafka avec une clé basée sur l'artiste source, l'album et le titre; la tâche attend l'accusé de réception du broker.
 
+Pour tester le nettoyage et Kafka sans appeler Spotify, déclenchez une exécution manuelle avec la configuration `{"use_existing_data": true}`. Ce mode réutilise tous les enregistrements du JSONL existant au lieu de filtrer sur l'horodatage du run :
+
+```powershell
+docker compose exec airflow airflow dags trigger spotify_tracks_ingestion --conf '{"use_existing_data": true}'
+```
+
 ### Quand l'extraction prend du temps
 
 Dans les logs de `extract_spotify_tracks`, la dernière ligne `Extraction N/200` indique quel artiste est en cours de traitement. Les attentes avant un nouvel appel Spotify sont aussi journalisées. Une tentative est limitée à deux heures et Airflow peut réessayer une fois, après cinq minutes. Si Spotify annonce un quota épuisé ou demande une attente supérieure à cinq minutes, la tâche échoue sans retry automatique : attendez le délai affiché.
@@ -47,7 +53,7 @@ Pour reprendre une extraction en échec, utilisez **Clear** sur `extract_spotify
 
 ### Démarrage local avec Docker Compose
 
-Le fichier `docker-compose.yml` démarre un Airflow autonome et un broker Kafka local. Le Dockerfile installe les dépendances Python de `requirements.txt` dans l'image Airflow. Le fichier `.env` à la racine est chargé par Airflow : ajoutez-y `SPOTIFY_CLIENT_ID` et `SPOTIFY_CLIENT_SECRET` avant le démarrage.
+Le fichier `docker-compose.yml` démarre un Airflow autonome, un broker Kafka local et Kafka UI pour parcourir les topics et les messages. Le Dockerfile installe les dépendances Python de `requirements.txt` dans l'image Airflow. Le fichier `.env` à la racine est chargé par Airflow : ajoutez-y `SPOTIFY_CLIENT_ID` et `SPOTIFY_CLIENT_SECRET` avant le démarrage.
 
 Depuis la racine du dépôt :
 
@@ -56,7 +62,7 @@ docker compose up --build -d
 docker compose logs airflow
 ```
 
-Ouvrez [http://localhost:8080](http://localhost:8080). Airflow génère les identifiants de son compte initial; récupérez le mot de passe dans les logs du service `airflow`. Le DAG apparaît sous `spotify_tracks_ingestion` et est créé en pause pour éviter une collecte involontaire. Dépausez-le dans l'interface, puis déclenchez-le manuellement pour exécuter les trois étapes. Le broker est accessible depuis l'hôte sur `localhost:29092`; le DAG utilise l'adresse interne `kafka:9092` et le topic `spotify-tracks`.
+Ouvrez [http://localhost:8080](http://localhost:8080) pour Airflow et [http://localhost:8081](http://localhost:8081) pour Kafka UI. Airflow génère les identifiants de son compte initial; récupérez le mot de passe dans les logs du service `airflow`. Le DAG apparaît sous `spotify_tracks_ingestion` et est créé en pause pour éviter une collecte involontaire. Dépausez-le dans l'interface, puis déclenchez-le manuellement pour exécuter les trois étapes. Dans Kafka UI, sélectionnez le cluster `local` puis le topic `spotify-tracks`. Le broker est accessible depuis l'hôte sur `localhost:29092`; le DAG utilise l'adresse interne `kafka:9092`.
 
 L'instance Compose est destinée au développement local (Airflow `SequentialExecutor` avec SQLite). Le dépôt et `data/output` sont partagés avec le conteneur pour que le DAG puisse importer les connecteurs et conserver les résultats. Les lots transformés restent sous `data/output/airflow/`, ignoré par Git. Arrêtez les services avec `docker compose down`; les volumes Airflow et Kafka sont conservés.
 

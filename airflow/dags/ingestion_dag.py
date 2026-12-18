@@ -1,3 +1,4 @@
+import logging
 import os
 import sys
 from datetime import datetime, timedelta, timezone
@@ -16,6 +17,7 @@ PROJECT_ROOT = Path(
 sys.path.insert(0, str(PROJECT_ROOT))
 
 RETRY_DELAY = timedelta(minutes=5)
+logger = logging.getLogger(__name__)
 
 
 @dag(
@@ -32,13 +34,22 @@ RETRY_DELAY = timedelta(minutes=5)
     },
     tags=["spotify", "kafka", "ingestion"],
 )
+
 def spotify_tracks_ingestion():
     @task(task_id="extract_spotify_tracks", execution_timeout=timedelta(hours=2))
-    def extract_tracks() -> dict[str, str]:
+    def extract_tracks() -> dict[str, str | None]:
         from connectors.spotify_connector import SpotifyRateLimitError
-        from src.producers.track_producer import run_ingestion
 
         dag_run = get_current_context()["dag_run"]
+        if (dag_run.conf or {}).get("use_existing_data") is True:
+            logger.info("Mode test: réutilisation de tous les enregistrements JSONL existants")
+            return {
+                "run_id": dag_run.run_id,
+                "extracted_at_utc": None,
+            }
+
+        from src.producers.track_producer import run_ingestion
+
         run_started_at = dag_run.start_date or datetime.now(timezone.utc)
         try:
             extracted_at_utc = run_ingestion(
@@ -56,7 +67,7 @@ def spotify_tracks_ingestion():
         }
 
     @task(task_id="clean_and_transform_tracks")
-    def clean_and_transform_tracks(run_metadata: dict[str, str]) -> str:
+    def clean_and_transform_tracks(run_metadata: dict[str, str | None]) -> str:
         from src.producers.track_transformer import transform_tracks
 
         output_path = transform_tracks(
