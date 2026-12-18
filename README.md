@@ -31,6 +31,29 @@ python validation\validate.py
 
 La collecte peut être longue et reste soumise aux quotas Spotify. Le validateur lit le fichier incrémental généré.
 
+## Orchestration Airflow et publication Kafka
+
+Le DAG `spotify_tracks_ingestion`, défini dans `airflow/dags/ingestion_dag.py`, s'exécute chaque jour et expose trois tâches dans l'interface Airflow :
+
+1. `extract_spotify_tracks` récupère les nouvelles occurrences Spotify et les ajoute au fichier incrémental.
+2. `clean_and_transform_tracks` valide les enregistrements avec le schéma JSON, retire les champs Spotify non retenus et prépare le lot de l'exécution.
+3. `publish_tracks_to_kafka` publie chaque occurrence dans Kafka avec une clé basée sur l'artiste source, l'album et le titre; la tâche attend l'accusé de réception du broker.
+
+### Démarrage local avec Docker Compose
+
+Le fichier `docker-compose.yml` démarre un Airflow autonome et un broker Kafka local. Le Dockerfile installe les dépendances Python de `requirements.txt` dans l'image Airflow. Le fichier `.env` à la racine est chargé par Airflow : ajoutez-y `SPOTIFY_CLIENT_ID` et `SPOTIFY_CLIENT_SECRET` avant le démarrage.
+
+Depuis la racine du dépôt :
+
+```powershell
+docker compose up --build -d
+docker compose logs airflow
+```
+
+Ouvrez [http://localhost:8080](http://localhost:8080). Airflow génère les identifiants de son compte initial; récupérez le mot de passe dans les logs du service `airflow`. Le DAG apparaît sous `spotify_tracks_ingestion` et est créé en pause pour éviter une collecte involontaire. Dépausez-le dans l'interface, puis déclenchez-le manuellement pour exécuter les trois étapes. Le broker est accessible depuis l'hôte sur `localhost:29092`; le DAG utilise l'adresse interne `kafka:9092` et le topic `spotify-tracks`.
+
+L'instance Compose est destinée au développement local (Airflow `SequentialExecutor` avec SQLite). Le dépôt et `data/output` sont partagés avec le conteneur pour que le DAG puisse importer les connecteurs et conserver les résultats. Les lots transformés restent sous `data/output/airflow/`, ignoré par Git. Arrêtez les services avec `docker compose down`; les volumes Airflow et Kafka sont conservés.
+
 ## Dashboard
 
 Démarrer le serveur depuis la racine :

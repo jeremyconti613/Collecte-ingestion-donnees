@@ -143,33 +143,38 @@ def append_new_tracks(
     return new_count, old_count, skipped_without_id, skipped_albums
 
 
-def main() -> None:
+def run_ingestion(extracted_at: str | None = None) -> str:
     load_dotenv(PROJECT_ROOT / ".env")
 
+    artist_limit = int(os.getenv("SPOTIFY_TRACK_ARTIST_LIMIT", "200"))
+    if artist_limit < 1:
+        raise ValueError("SPOTIFY_TRACK_ARTIST_LIMIT doit être supérieur à zéro")
+
+    artists = load_seed_artists(SEED_ARTISTS_PATH, artist_limit)
+    connector = SpotifyConnector(
+        client_id=os.getenv("SPOTIFY_CLIENT_ID", ""),
+        client_secret=os.getenv("SPOTIFY_CLIENT_SECRET", ""),
+    )
+    extracted_at = extracted_at or datetime.now(timezone.utc).isoformat()
+    new_count, old_count, skipped_without_id, skipped_albums = append_new_tracks(
+        connector=connector,
+        artists=artists,
+        output_path=TRACK_OUTPUT_PATH,
+        extracted_at=extracted_at,
+    )
+
+    print(
+        f"Terminé : {new_count} nouvelle(s) occurrence(s), "
+        f"{old_count} déjà connue(s), {skipped_albums} album(s) antérieur(s) "
+        f"ou sans date exploitable, {skipped_without_id} titre(s) sans ID stable."
+    )
+    print(f"Fichier incrémental : {TRACK_OUTPUT_PATH}")
+    return extracted_at
+
+
+def main() -> None:
     try:
-        artist_limit = int(os.getenv("SPOTIFY_TRACK_ARTIST_LIMIT", "200"))
-        if artist_limit < 1:
-            raise ValueError("SPOTIFY_TRACK_ARTIST_LIMIT doit être supérieur à zéro")
-
-        artists = load_seed_artists(SEED_ARTISTS_PATH, artist_limit)
-        connector = SpotifyConnector(
-            client_id=os.getenv("SPOTIFY_CLIENT_ID", ""),
-            client_secret=os.getenv("SPOTIFY_CLIENT_SECRET", ""),
-        )
-        extracted_at = datetime.now(timezone.utc).isoformat()
-        new_count, old_count, skipped_without_id, skipped_albums = append_new_tracks(
-            connector=connector,
-            artists=artists,
-            output_path=TRACK_OUTPUT_PATH,
-            extracted_at=extracted_at,
-        )
-
-        print(
-            f"Terminé : {new_count} nouvelle(s) occurrence(s), "
-            f"{old_count} déjà connue(s), {skipped_albums} album(s) antérieur(s) "
-            f"ou sans date exploitable, {skipped_without_id} titre(s) sans ID stable."
-        )
-        print(f"Fichier incrémental : {TRACK_OUTPUT_PATH}")
+        run_ingestion()
     except (SpotifyAPIError, ValueError) as exc:
         print(f"Erreur d'ingestion Spotify: {exc}", file=sys.stderr)
         raise SystemExit(1)
